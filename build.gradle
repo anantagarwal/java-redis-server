@@ -1,5 +1,6 @@
 plugins {
     id 'java'
+    id 'application'
 }
 
 group = 'io.anant'
@@ -17,4 +18,17 @@ dependencies {
 
 test {
     useJUnitPlatform()
+}
+
+// Allow passing --args to the run task:
+//   ./gradlew run               → port 6379
+//   ./gradlew run --args="6380" → port 6380
+application {
+    mainClass = 'io.anant.Main'
+}
+
+// Make stdout print immediately (no buffering)
+run {
+    standardInput = System.in
+    jvmArgs '-Xmx256m'
 }

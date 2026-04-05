@@ -1,0 +1,774 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Redis Internals — Tech Talk</title>
+  <meta name="description" content="A deep dive into Redis internals: IO multiplexing, epoll, RESP protocol, and why Redis is blazingly fast." />
+  <link rel="preconnect" href="https://fonts.googleapis.com" />
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+  <link href="https://fonts.googleapis.com/css2?family=Domine:wght@400;500;600;700&family=Inter:wght@300;400;500;600;700;800&family=JetBrains+Mono:wght@400;600&display=swap" rel="stylesheet" />
+  <link rel="stylesheet" href="https://cdnjs.cloudflare.com/ajax/libs/reveal.js/5.1.0/reveal.min.css" />
+  <link rel="stylesheet" href="https://cdnjs.cloudflare.com/ajax/libs/reveal.js/5.1.0/theme/black.min.css" />
+  <style>
+    /* ─────────────────────────────────────────────
+       Audax colour system
+       Primary BG  : #0D231E  (deep forest green)
+       Surface     : #16302A  (lifted forest green)
+       Card        : #1C3D35  (card green)
+       Coral       : #EF7D55  (primary accent — headings, CTAs)
+       Cyan        : #00AEEF  (secondary accent)
+       Pink        : #E8475F  (tertiary accent)
+       Sand        : #F1E5D7  (warm light — used sparingly for contrast)
+       Text white  : #FFFFFF
+       Text sand   : #F1E5D7
+       Muted       : #7A9E96  (desaturated green-grey)
+    ───────────────────────────────────────────── */
+    :root {
+      --bg:       #0D231E;
+      --surface:  #16302A;
+      --card:     #1C3D35;
+      --card-alt: #213D37;
+      --coral:    #EF7D55;
+      --coral-dim: rgba(239,125,85,0.18);
+      --coral-border: rgba(239,125,85,0.35);
+      --cyan:     #00AEEF;
+      --cyan-dim: rgba(0,174,239,0.15);
+      --pink:     #E8475F;
+      --sand:     #F1E5D7;
+      --white:    #FFFFFF;
+      --muted:    #7A9E96;
+      --border:   rgba(255,255,255,0.08);
+      --border-coral: rgba(239,125,85,0.3);
+    }
+
+    .reveal-viewport { background: var(--bg); }
+    .reveal {
+      font-family: 'Inter', sans-serif;
+      font-size: 36px;
+      color: var(--sand);
+    }
+
+    /* ─── Slide base ─── */
+    .reveal .slides section {
+      text-align: left;
+      padding: 0 60px;
+      height: 100%;
+      display: flex;
+      flex-direction: column;
+      justify-content: center;
+    }
+
+    /* ─── Typography ─── */
+    .reveal h1, .reveal h2 {
+      font-family: 'Domine', Georgia, serif;
+      font-weight: 700;
+      letter-spacing: -0.01em;
+      margin: 0 0 0.2em;
+      line-height: 1.1;
+      color: var(--white);
+    }
+    .reveal h3 {
+      font-family: 'Inter', sans-serif;
+      font-size: 0.95em;
+      font-weight: 700;
+      color: var(--coral);
+      margin: 0 0 0.25em;
+      letter-spacing: 0.01em;
+    }
+    .reveal h1 { font-size: 2.3em; }
+    .reveal h2 { font-size: 1.55em; }
+
+    .reveal p  { font-size: 0.68em; line-height: 1.72; color: var(--sand); margin: 0.22em 0; }
+    .reveal ul, .reveal ol { font-size: 0.66em; line-height: 1.9; color: #c8d8d4; padding-left: 1.2em; }
+    .reveal li { margin: 0.05em 0; }
+
+    .reveal code {
+      font-family: 'JetBrains Mono', monospace;
+      font-size: 0.83em;
+      background: rgba(0,174,239,0.12);
+      color: var(--cyan);
+      border-radius: 4px;
+      padding: 2px 6px;
+    }
+    .reveal pre { margin: 0.35em 0; }
+    .reveal pre code {
+      font-size: 0.58em;
+      background: #0a1c18;
+      color: #c8d8d4;
+      border: 1px solid rgba(255,255,255,0.07);
+      border-radius: 10px;
+      padding: 0.9em 1.3em;
+      line-height: 1.72;
+      display: block;
+      overflow: hidden;
+      box-shadow: 0 4px 24px rgba(0,0,0,0.5);
+    }
+
+    /* ─── Accents ─── */
+    .coral  { color: var(--coral); }
+    .cyan   { color: var(--cyan); }
+    .pink   { color: var(--pink); }
+    .sand   { color: var(--sand); }
+    .muted  { color: var(--muted); }
+    .white  { color: var(--white); }
+
+    /* ─── Tag badge ─── */
+    .tag {
+      display: inline-block;
+      font-family: 'Inter', sans-serif;
+      font-size: 0.38em;
+      font-weight: 700;
+      letter-spacing: 0.12em;
+      text-transform: uppercase;
+      background: var(--coral-dim);
+      color: var(--coral);
+      border: 1px solid var(--coral-border);
+      border-radius: 3px;
+      padding: 3px 10px;
+      margin-bottom: 0.45em;
+    }
+
+    /* ─── Horizontal rule / divider ─── */
+    .hdivider {
+      width: 44px; height: 3px;
+      background: linear-gradient(90deg, var(--coral), var(--pink));
+      border-radius: 2px; margin: 0.15em 0 0.5em;
+    }
+
+    /* ─── Narrative bridge (next question) ─── */
+    .next-q {
+      border-top: 1px solid rgba(255,255,255,0.06);
+      margin-top: auto; padding-top: 0.45em;
+      font-size: 0.46em; color: var(--muted);
+      font-style: italic; display: flex; align-items: center; gap: 0.5em;
+    }
+    .next-q .arrow { color: var(--coral); font-style: normal; font-size: 1.15em; }
+
+    /* ─── Slide number ─── */
+    .slide-num {
+      font-size: 0.30em; color: rgba(255,255,255,0.18);
+      position: absolute; top: 28px; right: 32px; letter-spacing: 0.06em;
+    }
+
+    /* ─── Grid layouts ─── */
+    .grid-2 { display: grid; grid-template-columns: 1fr 1fr; gap: 0.8em; }
+    .grid-3 { display: grid; grid-template-columns: 1fr 1fr 1fr; gap: 0.7em; }
+
+    /* ─── Cards ─── */
+    .card {
+      background: var(--card);
+      border: 1px solid rgba(255,255,255,0.07);
+      border-radius: 12px; padding: 0.85em 1em;
+      transition: transform 0.2s, box-shadow 0.2s;
+    }
+    .card:hover { transform: translateY(-2px); box-shadow: 0 8px 24px rgba(0,0,0,0.35); }
+    .card .card-icon  { font-size: 1.35em; margin-bottom: 0.12em; }
+    .card .card-title { font-size: 0.57em; font-weight: 700; color: var(--white); margin: 0 0 0.12em; font-family: 'Inter', sans-serif; }
+    .card .card-desc  { font-size: 0.49em; color: var(--muted); line-height: 1.55; margin: 0; }
+
+    .card.hi-coral  { border-color: var(--coral-border); background: linear-gradient(135deg, #1f3d35, #1a3028); }
+    .card.hi-cyan   { border-color: rgba(0,174,239,0.3); background: linear-gradient(135deg, #1a3535, #162e2e); }
+    .card.hi-pink   { border-color: rgba(232,71,95,0.3); }
+
+    /* ─── Highlight / callout boxes ─── */
+    .hbox {
+      background: linear-gradient(135deg, rgba(239,125,85,0.1), rgba(239,125,85,0.04));
+      border: 1px solid var(--coral-border);
+      border-radius: 10px; padding: 0.6em 0.9em; margin: 0.35em 0;
+    }
+    .hbox p { color: var(--sand); font-size: 0.59em; margin: 0; }
+
+    .hbox.cyan-box {
+      background: linear-gradient(135deg, rgba(0,174,239,0.08), transparent);
+      border-color: rgba(0,174,239,0.28);
+    }
+    .hbox.surface-box {
+      background: var(--surface);
+      border-color: rgba(255,255,255,0.08);
+    }
+
+    /* ─── Two-column ─── */
+    .two-col { display: flex; gap: 1.4em; align-items: flex-start; }
+    .two-col .col { flex: 1; }
+
+    /* ─── I/O flow diagram ─── */
+    .flow { display: flex; align-items: center; gap: 0.45em; font-size: 0.5em; flex-wrap: nowrap; }
+    .fbox {
+      background: var(--card); border: 1px solid rgba(255,255,255,0.08);
+      border-radius: 8px; padding: 0.4em 0.65em; text-align: center;
+      min-width: 76px; font-weight: 600; flex-shrink: 0; font-family: 'Inter', sans-serif;
+    }
+    .fbox.coral { border-color: var(--coral-border); color: var(--coral); }
+    .fbox.cyan  { border-color: rgba(0,174,239,0.4); color: var(--cyan); }
+    .fbox.pink  { border-color: rgba(232,71,95,0.4); color: var(--pink); }
+    .fbox.dim   { opacity: 0.35; }
+    .farrow { color: var(--muted); font-size: 1.25em; flex-shrink: 0; }
+    .flab { font-size: 0.76em; color: var(--muted); text-align: center; margin-top: 0.13em; }
+
+    /* ─── Stat boxes ─── */
+    .stat-box {
+      background: var(--card); border: 1px solid rgba(255,255,255,0.07);
+      border-radius: 10px; padding: 0.6em 0.75em; text-align: center;
+    }
+    .stat-box .stat-val {
+      font-size: 1.05em; font-weight: 900; font-family: 'Domine', serif;
+      color: var(--coral); line-height: 1;
+    }
+    .stat-box .stat-lbl {
+      font-size: 0.38em; color: var(--muted); margin-top: 0.3em;
+      text-transform: uppercase; letter-spacing: 0.06em;
+    }
+
+    /* ─── Throughput bars ─── */
+    .bar-wrap { margin: 0.22em 0; }
+    .bar-label { display: flex; justify-content: space-between; font-size: 0.49em; color: #8ab0a8; margin-bottom: 0.16em; }
+    .bar-outer { background: rgba(255,255,255,0.06); border-radius: 3px; height: 8px; overflow: hidden; }
+    .bar-inner { height: 100%; border-radius: 3px; animation: barGrow 1.4s cubic-bezier(.4,0,.2,1) both; }
+    .bar-coral { background: linear-gradient(90deg, var(--coral), var(--pink)); }
+    .bar-cyan  { background: linear-gradient(90deg, var(--cyan), #5dd4f8); }
+    @keyframes barGrow { from { width: 0 !important; } }
+
+    /* ─── RESP protocol lines ─── */
+    .resp-line { display: flex; align-items: baseline; gap: 0.4em; font-size: 0.51em; margin: 0.1em 0; }
+    .resp-type { min-width: 1.1em; font-weight: 800; font-family: 'JetBrains Mono', monospace; }
+    .resp-desc { color: var(--muted); font-style: italic; font-size: 0.9em; }
+
+    /* ─── Kernel diagram nodes ─── */
+    .kernel-row { display: flex; gap: 0.55em; align-items: stretch; font-size: 0.47em; margin: 0.4em 0; }
+    .knode {
+      flex: 1; border-radius: 10px; padding: 0.6em 0.75em;
+      text-align: center; border: 1px solid; font-weight: 600;
+    }
+    .knode-title { font-size: 0.92em; margin-bottom: 0.28em; font-family: 'Inter', sans-serif; }
+    .knode-body  { font-size: 0.76em; color: var(--muted); line-height: 1.55; }
+    .knode.coral-node { border-color: var(--coral-border); background: rgba(239,125,85,0.06); color: var(--coral); }
+    .knode.cyan-node  { border-color: rgba(0,174,239,0.35); background: rgba(0,174,239,0.05); color: var(--cyan); }
+    .knode.pink-node  { border-color: rgba(232,71,95,0.35); background: rgba(232,71,95,0.05); color: var(--pink); }
+    .kconn { display: flex; align-items: center; color: var(--muted); font-size: 1.4em; padding: 0 0.08em; }
+
+    /* ─── Title slide ─── */
+    #slide-title {
+      text-align: center; justify-content: center; align-items: center;
+      background: radial-gradient(ellipse at 60% 40%, rgba(239,125,85,0.06) 0%, transparent 65%),
+                  radial-gradient(ellipse at 30% 70%, rgba(0,174,239,0.05) 0%, transparent 60%);
+    }
+    #slide-title .logo-mark {
+      width: 80px; height: 80px; border-radius: 18px;
+      background: linear-gradient(135deg, var(--coral), var(--pink));
+      display: flex; align-items: center; justify-content: center;
+      font-size: 2em; margin: 0 auto 0.5em;
+      box-shadow: 0 0 40px rgba(239,125,85,0.4), 0 0 80px rgba(239,125,85,0.12);
+      animation: pulse 2.8s ease-in-out infinite;
+    }
+    @keyframes pulse {
+      0%,100% { box-shadow: 0 0 30px rgba(239,125,85,0.35); }
+      50%      { box-shadow: 0 0 60px rgba(239,125,85,0.65), 0 0 100px rgba(239,125,85,0.2); }
+    }
+    #slide-title h1 { text-align: center; font-size: 2.5em; }
+    #slide-title h1 .coral { color: var(--coral); }
+    #slide-title .paradox {
+      margin: 0.55em auto 0;
+      display: inline-flex; align-items: center; gap: 0.8em;
+      background: var(--surface); border: 1px solid rgba(255,255,255,0.08);
+      border-radius: 40px; padding: 0.38em 1.1em;
+      font-size: 0.5em; color: var(--muted);
+    }
+    #slide-title .chip {
+      background: var(--coral-dim); color: var(--coral);
+      border: 1px solid var(--coral-border);
+      border-radius: 20px; padding: 0.18em 0.65em; font-weight: 700;
+    }
+    #slide-title .presenter {
+      font-size: 0.37em; color: var(--muted); margin-top: 1.3em;
+      letter-spacing: 0.04em;
+    }
+
+    /* ─── Live dot ─── */
+    .live-dot {
+      display: inline-block; width: 8px; height: 8px; border-radius: 50%;
+      background: var(--cyan); margin-right: 6px; vertical-align: middle;
+      animation: blink 1.3s ease-in-out infinite;
+    }
+    @keyframes blink { 0%,100% { opacity:1; } 50% { opacity:0.15; } }
+
+    /* ─── Reveal overrides ─── */
+    .reveal .progress { color: var(--coral); }
+    .reveal .controls button { color: var(--coral); }
+  </style>
+</head>
+<body>
+<div class="reveal">
+<div class="slides">
+
+  <!-- ══════════════════════════════════════════
+       SLIDE 1 — Hook: the paradox
+       ══════════════════════════════════════════ -->
+  <section id="slide-title">
+    <div class="logo-mark">⚡</div>
+    <h1>Redis <span class="coral">Internals</span></h1>
+    <div class="paradox">
+      <span class="chip">Single Thread</span>
+      <span>yet handles</span>
+      <span class="chip">100,000+ ops / sec</span>
+      <span>— how?</span>
+    </div>
+    <p class="presenter">Tech Talk · 10 min</p>
+  </section>
+
+  <!-- ══════════════════════════════════════════
+       SLIDE 2 — What is Redis?
+       ══════════════════════════════════════════ -->
+  <section>
+    <div class="slide-num">02 / 10</div>
+    <span class="tag">Context</span>
+    <h2>What is <span class="coral">Redis</span>?</h2>
+    <div class="hdivider"></div>
+    <p style="margin-bottom:0.5em;">Remote Dictionary Server — one tool, many roles. The common thread across all of them: <strong style="color:var(--white)">it needs to be fast</strong>.</p>
+    <div class="grid-3">
+      <div class="card hi-coral">
+        <div class="card-icon">🗄️</div>
+        <div class="card-title">Cache</div>
+        <div class="card-desc">Sub-millisecond look-aside cache in front of your DB</div>
+      </div>
+      <div class="card">
+        <div class="card-icon">💾</div>
+        <div class="card-title">Database</div>
+        <div class="card-desc">Persistence via RDB snapshots &amp; AOF logs</div>
+      </div>
+      <div class="card">
+        <div class="card-icon">📨</div>
+        <div class="card-title">Message Broker</div>
+        <div class="card-desc">Pub/Sub &amp; Lists as reliable queues</div>
+      </div>
+      <div class="card">
+        <div class="card-icon">🌊</div>
+        <div class="card-title">Streaming Engine</div>
+        <div class="card-desc">Redis Streams — lightweight Kafka alternative</div>
+      </div>
+      <div class="card">
+        <div class="card-icon">📈</div>
+        <div class="card-title">Time Series</div>
+        <div class="card-desc">RedisTimeSeries for metrics &amp; monitoring</div>
+      </div>
+      <div class="card">
+        <div class="card-icon">🔮</div>
+        <div class="card-title">Vector Store</div>
+        <div class="card-desc">Semantic search &amp; AI embedding retrieval</div>
+      </div>
+    </div>
+    <div class="next-q">
+      <span class="arrow">→</span>
+      Every one of these use cases demands speed. So let's understand <em>where</em> that speed actually comes from.
+    </div>
+  </section>
+
+  <!-- ══════════════════════════════════════════
+       SLIDE 3 — Where is the bottleneck?
+       ══════════════════════════════════════════ -->
+  <section>
+    <div class="slide-num">03 / 10</div>
+    <span class="tag">The Insight</span>
+    <h2>Where is the <span class="coral">Bottleneck</span>?</h2>
+    <div class="hdivider"></div>
+    <p>Before we talk about Redis's architecture, we need to understand one fundamental fact about latency.</p>
+    <div class="grid-2" style="margin-top:0.5em;">
+      <div class="card hi-coral">
+        <div class="card-icon">🐢</div>
+        <div class="card-title">Network I/O is SLOW</div>
+        <div class="card-desc">
+          TCP round-trip on localhost ≈ <strong style="color:var(--white)">50–100 µs</strong><br/>
+          On LAN ≈ <strong style="color:var(--white)">0.5–2 ms</strong><br/>
+          Packet: NIC → kernel buffer → user space copy<br/>
+          <span style="color:var(--coral); font-weight:700;">This is always the bottleneck.</span>
+        </div>
+      </div>
+      <div class="card hi-cyan">
+        <div class="card-icon">⚡</div>
+        <div class="card-title">In-Memory ops are FAST</div>
+        <div class="card-desc">
+          RAM access ≈ <strong style="color:var(--white)">60–100 ns</strong><br/>
+          HashMap lookup ≈ <strong style="color:var(--white)">10–50 ns</strong><br/>
+          String compare ≈ nanoseconds<br/>
+          <span style="color:var(--cyan); font-weight:700;">1,000–10,000× faster than network.</span>
+        </div>
+      </div>
+    </div>
+    <div class="hbox cyan-box" style="margin-top:0.5em;">
+      <p>💡 Redis's core insight: <strong style="color:var(--white)">keep data in RAM, and network I/O will always be the limiting factor</strong> — never the actual computation. A single thread doing in-memory work is more than fast enough.</p>
+    </div>
+    <div class="next-q">
+      <span class="arrow">→</span>
+      But if it's single-threaded, what happens when that one thread has to <em>wait</em> for network data from thousands of clients?
+    </div>
+  </section>
+
+  <!-- ══════════════════════════════════════════
+       SLIDE 4 — The blocking I/O problem
+       ══════════════════════════════════════════ -->
+  <section>
+    <div class="slide-num">04 / 10</div>
+    <span class="tag">The Problem</span>
+    <h2>The <span class="coral">Blocking I/O</span> Problem</h2>
+    <div class="hdivider"></div>
+    <p>System calls like <code>read()</code> are <span class="coral">blocking by default</span>. The thread sleeps until the kernel has data to hand over.</p>
+
+    <div style="margin: 0.55em 0;">
+      <p style="font-size:0.5em; color:var(--muted); margin-bottom:0.28em;">WITHOUT multiplexing — naive single-threaded server:</p>
+      <div class="flow">
+        <div><div class="fbox coral">Client A</div><div class="flab">sends cmd</div></div>
+        <div class="farrow">→</div>
+        <div><div class="fbox coral">read()</div><div class="flab">🚫 BLOCKS</div></div>
+        <div class="farrow">→</div>
+        <div><div class="fbox">Thread</div><div class="flab">😴 sleeping</div></div>
+        <div class="farrow">···</div>
+        <div><div class="fbox dim">Client B</div><div class="flab">⏳ ignored</div></div>
+        <div class="farrow">···</div>
+        <div><div class="fbox dim">Client C</div><div class="flab">⏳ ignored</div></div>
+      </div>
+    </div>
+
+    <div class="hbox" style="margin-top:0.3em;">
+      <p>⚠️ While the single thread is blocked waiting for Client A's bytes to arrive, <strong style="color:var(--white)">every other connected client is completely frozen</strong>. A slow client poisons everyone.</p>
+    </div>
+
+    <h3 style="margin-top:0.6em;">The obvious solutions — all expensive:</h3>
+    <ul>
+      <li>One thread per client → thread explosion, context-switch overhead, lock complexity</li>
+      <li>One process per client → even heavier resource usage</li>
+      <li style="color:var(--coral);">What we really want: <strong>get notified when data is ready, don't wait for it</strong></li>
+    </ul>
+    <div class="next-q">
+      <span class="arrow">→</span>
+      Is there a way for the OS to <em>tell us</em> when a socket has data, instead of us blocking to find out?
+    </div>
+  </section>
+
+  <!-- ══════════════════════════════════════════
+       SLIDE 5 — IO Multiplexing
+       ══════════════════════════════════════════ -->
+  <section>
+    <div class="slide-num">05 / 10</div>
+    <span class="tag">The Solution</span>
+    <h2><span class="coral">I/O Multiplexing</span> — Don't Wait, Get Notified</h2>
+    <div class="hdivider"></div>
+    <div class="two-col">
+      <div class="col">
+        <h3>🍽️ The Restaurant Analogy</h3>
+        <p><strong style="color:var(--white)">Blocking I/O</strong> — a dedicated waiter stands frozen at each table, doing nothing until someone speaks. You need 1,000 waiters for 1,000 tables.</p>
+        <p style="margin-top:0.38em;"><strong style="color:var(--white)">I/O Multiplexing</strong> — one waiter roams freely. Each table has a <em>call button</em>. The waiter only walks over when a button is pressed. One waiter, 1,000 tables.</p>
+        <div class="hbox cyan-box" style="margin-top:0.5em;">
+          <p>✅ Instead of <code>read()</code> blocking, we register interest with the OS. It notifies us <strong style="color:var(--white)">only when a socket actually has data</strong>. Zero idle waiting.</p>
+        </div>
+      </div>
+      <div class="col">
+        <pre><code>// ❌ Blocking — one client at a time
+fd = accept();
+data = read(fd);  // sleeps here 😴
+
+
+// ✅ Multiplexing — all clients at once
+interest_list.add(fd_A);
+interest_list.add(fd_B);
+interest_list.add(fd_C);
+
+// OS tells us when any fd is ready:
+ready_fds = wait_for_events();
+
+for fd in ready_fds:
+    data = read(fd);  // guaranteed ready ✅</code></pre>
+      </div>
+    </div>
+    <div class="next-q">
+      <span class="arrow">→</span>
+      This "wait for events" mechanism — where does it come from? Which part of the system implements it?
+    </div>
+  </section>
+
+  <!-- ══════════════════════════════════════════
+       SLIDE 6 — epoll / kqueue / IOCP
+       ══════════════════════════════════════════ -->
+  <section>
+    <div class="slide-num">06 / 10</div>
+    <span class="tag">OS Feature</span>
+    <h2>The <span class="coral">Kernel</span> Rings the Bell</h2>
+    <div class="hdivider"></div>
+    <p style="font-size:0.54em; margin-bottom:0.38em;">
+      This is <strong style="color:var(--white)">not a language feature</strong> — Node.js, Nginx, and Redis all use the same OS-level mechanism.
+      <span class="cyan"> Linux: epoll &nbsp;·&nbsp; macOS: kqueue &nbsp;·&nbsp; Windows: IOCP</span>
+    </p>
+
+    <div class="kernel-row">
+      <div class="knode coral-node">
+        <div class="knode-title">🖥️ Redis Process</div>
+        <div class="knode-body">
+          <code>epoll_create1()</code> — create monitor<br/>
+          <code>epoll_ctl(ADD, fd)</code> — register socket<br/>
+          <code>epoll_wait()</code> — block until ready<br/>
+          <em>→ loop forever, process events</em>
+        </div>
+      </div>
+      <div class="kconn">⇄</div>
+      <div class="knode cyan-node">
+        <div class="knode-title">🐧 Kernel</div>
+        <div class="knode-body">
+          Watches all registered fds<br/>
+          Packet arrives → NIC DMA → <strong style="color:var(--white)">kernel ring buffer</strong><br/>
+          Redis is <em>not scheduled</em> during this<br/>
+          <em>→ marks fd as ready</em>
+        </div>
+      </div>
+      <div class="kconn">→</div>
+      <div class="knode pink-node">
+        <div class="knode-title">⚡ Notification</div>
+        <div class="knode-body">
+          <code>epoll_wait()</code> returns<br/>
+          Returns <em>list of ready fds</em><br/>
+          <strong style="color:var(--white)">Kernel buffer → user space</strong> copy happens <em>only now</em><br/>
+          <em>→ Redis calls read(), data guaranteed</em>
+        </div>
+      </div>
+    </div>
+
+    <div class="grid-2" style="margin-top:0.45em; gap:0.5em;">
+      <div class="card">
+        <div class="card-title">O(1) per event — not O(n) per poll</div>
+        <div class="card-desc">Old <code>select()</code>/<code>poll()</code> scanned all fds every call. epoll maintains a ready-list in the kernel — only ready fds returned. Scales to 100K+ connections.</div>
+      </div>
+      <div class="card">
+        <div class="card-title">Java NIO <code>Selector</code> = epoll in a suit</div>
+        <div class="card-desc">Java's <code>Selector</code> calls <code>epoll</code> on Linux, <code>kqueue</code> on macOS, <code>IOCP</code> on Windows — same model, cross-platform API. Our demo server uses exactly this.</div>
+      </div>
+    </div>
+    <div class="next-q">
+      <span class="arrow">→</span>
+      Now Redis's single thread is never idle — it processes events the moment the kernel says they're ready.
+    </div>
+  </section>
+
+  <!-- ══════════════════════════════════════════
+       SLIDE 7 — Single-thread + Atomic
+       (pays off NOW — consequence, not a limitation)
+       ══════════════════════════════════════════ -->
+  <section>
+    <div class="slide-num">07 / 10</div>
+    <span class="tag">Architecture</span>
+    <h2>Single Thread + epoll = <span class="coral">Elegant</span></h2>
+    <div class="hdivider"></div>
+    <div class="two-col">
+      <div class="col">
+        <p>With epoll handling all the waiting, Redis's single thread is <strong style="color:var(--white)">always doing useful work</strong> — never blocking. And single-threading gives us something extra for free:</p>
+        <div class="hbox cyan-box" style="margin-top:0.45em;">
+          <p>🔒 <strong style="color:var(--white)">Every command is atomic.</strong> There's only one thread — no interleaving, no race conditions, no locks, no mutexes. Concurrency is simply not a problem.</p>
+        </div>
+        <ul style="margin-top:0.45em;">
+          <li>No lock contention overhead</li>
+          <li>No context-switch cost between threads</li>
+          <li>CPU cache stays hot — one thread, same data</li>
+          <li><code>MULTI/EXEC</code> for compound atomicity</li>
+        </ul>
+        <p style="font-size:0.44em; color:var(--muted); margin-top:0.38em;">* Redis 6+ added I/O threads for read/write syscalls, but <em>command execution</em> stays single-threaded.</p>
+      </div>
+      <div class="col">
+        <pre><code style="font-size:0.76em;">// The Redis event loop — simplified
+epoll_fd = epoll_create1();
+
+while (true) {
+
+  // Block until any client has data
+  ready = epoll_wait(epoll_fd);
+
+  for each fd in ready:
+    cmd = read(fd);       // never blocks
+    result = execute(cmd); // in-memory, ~ns
+    write(fd, result);    // send response
+
+  // Repeat — no threads needed
+}</code></pre>
+        <p style="font-size:0.44em; color:var(--muted); margin-top:0.28em;">One loop. Thousands of clients. No waiting.</p>
+      </div>
+    </div>
+    <div class="next-q">
+      <span class="arrow">→</span>
+      But how do clients and Redis actually speak to each other? What does the wire format look like?
+    </div>
+  </section>
+
+  <!-- ══════════════════════════════════════════
+       SLIDE 8 — RESP Protocol
+       ══════════════════════════════════════════ -->
+  <section>
+    <div class="slide-num">08 / 10</div>
+    <span class="tag">Wire Protocol</span>
+    <h2><span class="coral">RESP</span> — Designed for the Event Loop</h2>
+    <div class="hdivider"></div>
+    <p style="font-size:0.54em; margin-bottom:0.38em;">RESP (Redis Serialization Protocol) is <strong style="color:var(--white)">deliberately simple and text-based</strong> — exactly what you need to parse efficiently inside a single-threaded event loop.</p>
+    <div class="two-col">
+      <div class="col">
+        <h3>Type prefix tells you everything</h3>
+        <div class="resp-line"><span class="resp-type" style="color:var(--coral);">*</span><code>*3\r\n</code><span class="resp-desc">— Array, 3 elements</span></div>
+        <div class="resp-line"><span class="resp-type" style="color:var(--cyan);">$</span><code>$3\r\n</code><span class="resp-desc">— Bulk string, 3 bytes follow</span></div>
+        <div class="resp-line"><span class="resp-type" style="color:#3ecf8e;">+</span><code>+OK\r\n</code><span class="resp-desc">— Simple string response</span></div>
+        <div class="resp-line"><span class="resp-type" style="color:var(--pink);">-</span><code>-ERR msg\r\n</code><span class="resp-desc">— Error response</span></div>
+        <div class="resp-line"><span class="resp-type" style="color:var(--sand);">:</span><code>:42\r\n</code><span class="resp-desc">— Integer</span></div>
+
+        <div class="hbox" style="margin-top:0.5em;">
+          <p>🔑 You know exactly <strong style="color:var(--white)">how many bytes to read</strong> from the first line. No searching for delimiters. Parses in a single linear pass — perfect for a socket buffer.</p>
+        </div>
+      </div>
+      <div class="col">
+        <h3><code>SET foo bar</code> on the wire:</h3>
+        <pre><code style="font-size:0.75em;">*3\r\n        ← command has 3 parts
+$3\r\n        ← next token is 3 bytes
+SET\r\n       ← the command name
+$3\r\n        ← next token is 3 bytes
+foo\r\n       ← the key
+$3\r\n        ← next token is 3 bytes
+bar\r\n       ← the value
+
+Response:
++OK\r\n       ← simple string
+
+GET foo → $3\r\nbar\r\n  (or $-1 if missing)</code></pre>
+      </div>
+    </div>
+    <div class="next-q">
+      <span class="arrow">→</span>
+      Put it all together — what does the throughput actually look like?
+    </div>
+  </section>
+
+  <!-- ══════════════════════════════════════════
+       SLIDE 9 — Throughput payoff
+       ══════════════════════════════════════════ -->
+  <section>
+    <div class="slide-num">09 / 10</div>
+    <span class="tag">Payoff</span>
+    <h2>The Result: <span class="coral">Throughput</span></h2>
+    <div class="hdivider"></div>
+    <p style="font-size:0.53em; margin-bottom:0.45em;">Memory is fast. epoll keeps the thread busy. RESP parses in nanoseconds. Put it together:</p>
+    <div class="two-col">
+      <div class="col">
+        <h3>redis-benchmark numbers</h3>
+        <div class="bar-wrap">
+          <div class="bar-label"><span>GET — single client</span><span class="cyan">~100K ops/sec</span></div>
+          <div class="bar-outer"><div class="bar-inner bar-cyan" style="width:35%;"></div></div>
+        </div>
+        <div class="bar-wrap" style="margin-top:0.3em;">
+          <div class="bar-label"><span>SET/GET — 50 parallel clients</span><span class="cyan">~180K ops/sec</span></div>
+          <div class="bar-outer"><div class="bar-inner bar-cyan" style="width:62%;"></div></div>
+        </div>
+        <div class="bar-wrap" style="margin-top:0.3em;">
+          <div class="bar-label"><span>GET — pipelining (P=16)</span><span class="coral">~1.8M ops/sec</span></div>
+          <div class="bar-outer"><div class="bar-inner bar-coral" style="width:100%;"></div></div>
+        </div>
+        <p style="font-size:0.41em; color:var(--muted); margin-top:0.3em;">Source: official Redis benchmark docs, commodity hardware</p>
+
+        <div class="grid-2" style="margin-top:0.45em; gap:0.38em;">
+          <div class="stat-box"><div class="stat-val">&lt; 1ms</div><div class="stat-lbl">p99 latency</div></div>
+          <div class="stat-box"><div class="stat-val">~10 ns</div><div class="stat-lbl">in-memory op</div></div>
+          <div class="stat-box"><div class="stat-val">~100 µs</div><div class="stat-lbl">network RTT</div></div>
+          <div class="stat-box"><div class="stat-val">O(1)</div><div class="stat-lbl">epoll per event</div></div>
+        </div>
+      </div>
+      <div class="col">
+        <h3>Why single-thread wins</h3>
+        <ul style="font-size:0.61em;">
+          <li><strong style="color:var(--white)">No lock contention</strong> — threads fighting for locks is expensive; Redis has none</li>
+          <li><strong style="color:var(--white)">No context switches</strong> — OS scheduler switching costs ~1–10 µs each time</li>
+          <li><strong style="color:var(--white)">Hot CPU cache</strong> — one thread always touches the same data</li>
+          <li><strong style="color:var(--white)">epoll batch delivery</strong> — one <code>epoll_wait()</code> returns 100s of ready fds; process them all in one tight loop</li>
+        </ul>
+        <div class="hbox cyan-box" style="margin-top:0.5em;">
+          <p>🏆 The bottleneck is always the <em>network wire</em>, never the thread. One thread, running at full speed, is enough to saturate a 10 Gbps NIC.</p>
+        </div>
+      </div>
+    </div>
+  </section>
+
+  <!-- ══════════════════════════════════════════
+       SLIDE 10 — Live Demo
+       ══════════════════════════════════════════ -->
+  <section>
+    <div class="slide-num">10 / 10</div>
+    <span class="tag">Demo</span>
+    <h2><span class="live-dot"></span>Live <span class="coral">Demo</span></h2>
+    <div class="hdivider"></div>
+    <div class="two-col">
+      <div class="col">
+        <h3>What we built</h3>
+        <p style="font-size:0.53em; margin-bottom:0.38em;">A Java Redis server that demonstrates every concept from this talk:</p>
+        <ul style="font-size:0.59em;">
+          <li>Java NIO <code>Selector</code> → epoll under the hood</li>
+          <li>Single event loop, non-blocking reads</li>
+          <li>RESP parser reads directly from socket buffer</li>
+          <li>In-memory <code>HashMap</code> store</li>
+          <li>Extensible command registry — one line to add new commands</li>
+        </ul>
+        <pre><code style="font-size:0.7em;"># Start the Java server
+./gradlew run
+
+# Connect with the real redis-cli
+redis-cli -p 6379 PING
+redis-cli -p 6379 SET name redis
+redis-cli -p 6379 GET name
+
+# Stress test
+redis-benchmark -p 6379 \
+  -t get,set -n 10000 -q</code></pre>
+      </div>
+      <div class="col">
+        <h3>RESP visible live on stdout</h3>
+        <pre><code style="font-size:0.7em;">[CONNECT   ] /127.0.0.1:52100
+             connected clients: 1
+
+[RESP IN ] *1\r\n$4\r\nPING\r\n
+[RESP OUT] +PONG\r\n
+
+[RESP IN ] *3\r\n$3\r\nSET\r\n
+           $4\r\nname\r\n
+           $5\r\nredis\r\n
+[RESP OUT] +OK\r\n
+
+[RESP IN ] *2\r\n$3\r\nGET\r\n
+           $4\r\nname\r\n
+[RESP OUT] $5\r\nredis\r\n</code></pre>
+        <div class="hbox" style="margin-top:0.38em;">
+          <p>👆 These raw bytes are exactly what a real Redis server sees — same protocol, same wire format.</p>
+        </div>
+      </div>
+    </div>
+  </section>
+
+</div><!-- /.slides -->
+</div><!-- /.reveal -->
+
+<script src="https://cdnjs.cloudflare.com/ajax/libs/reveal.js/5.1.0/reveal.min.js"></script>
+<script>
+  Reveal.initialize({
+    hash: true,
+    slideNumber: false,
+    progress: true,
+    controls: true,
+    center: false,
+    transition: 'slide',
+    transitionSpeed: 'default',
+    backgroundTransition: 'fade',
+    width: 1280,
+    height: 720,
+    margin: 0.04,
+    minScale: 0.2,
+    maxScale: 2.0,
+  });
+
+  Reveal.on('slidechanged', event => {
+    const bars = event.currentSlide.querySelectorAll('.bar-inner');
+    bars.forEach(b => {
+      const w = b.style.width;
+      b.style.width = '0';
+      requestAnimationFrame(() => { setTimeout(() => { b.style.width = w; }, 50); });
+    });
+  });
+</script>
+</body>
+</html>

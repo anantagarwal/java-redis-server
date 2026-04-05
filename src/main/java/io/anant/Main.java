@@ -1,17 +1,38 @@
 package io.anant;
 
-//TIP To <b>Run</b> code, press <shortcut actionId="Run"/> or
-// click the <icon src="AllIcons.Actions.Execute"/> icon in the gutter.
-public class Main {
-    public static void main(String[] args) {
-        //TIP Press <shortcut actionId="ShowIntentionActions"/> with your caret at the highlighted text
-        // to see how IntelliJ IDEA suggests fixing it.
-        System.out.printf("Hello and welcome!");
+import io.anant.command.CommandRegistry;
+import io.anant.store.InMemoryStore;
 
-        for (int i = 1; i <= 5; i++) {
-            //TIP Press <shortcut actionId="Debug"/> to start debugging your code. We have set one <icon src="AllIcons.Debugger.Db_set_breakpoint"/> breakpoint
-            // for you, but you can always add more by pressing <shortcut actionId="ToggleLineBreakpoint"/>.
-            System.out.println("i = " + i);
+/**
+ * Entry point for the Java Redis Server.
+ *
+ * Usage:
+ *   ./gradlew run                  (default port 6379)
+ *   ./gradlew run --args="6380"    (custom port)
+ */
+public class Main {
+
+    public static void main(String[] args) {
+        int port = 6379;
+
+        if (args.length >= 1) {
+            try {
+                port = Integer.parseInt(args[0]);
+            } catch (NumberFormatException e) {
+                System.err.println("[WARN] Invalid port '" + args[0] + "', using default 6379");
+            }
+        }
+
+        CommandRegistry registry = CommandRegistry.defaultRegistry();
+        InMemoryStore store = new InMemoryStore();
+        RedisServer server = new RedisServer(port, registry, store);
+
+        try {
+            server.start();
+        } catch (Exception e) {
+            System.err.println("[FATAL] Server crashed: " + e.getMessage());
+            e.printStackTrace();
+            System.exit(1);
         }
     }
 }
